@@ -447,7 +447,7 @@ public final class Executor {
         case .type(let text):
             if let out = axType(text, app: app, planned: planned) { return out }
         case .press(let keys) where Self.isSelectAll(keys, held: planHeld):
-            if let node = app.focused, node.pid == pid, node.isText, !node.isSecure {
+            if pid != ownPID, let node = app.focused, node.pid == pid, node.isText, !node.isSecure {
                 guard let process = ProcessIdentity.of(pid) else { return fail("stale_target") }
                 return selectAll(field: AXTextField(node), pid: pid, planned: planned) { requested in
                     guard ProcessIdentity.stillBound(process, current: ProcessIdentity.of(pid)),
@@ -478,6 +478,11 @@ public final class Executor {
 
     /// Press a button-like element, or focus a text element.
     func axClick(_ hit: AXNode, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        // Our own AppKit controls must be driven on the main thread. An
+        // AXPress on our menu-bar item dispatches its action on this executor
+        // queue and crashes the app (#2488); leave it to the pixel path, whose
+        // AppDelegate entry point hops to the main thread.
+        guard hit.pid != ownPID else { return nil }
         var node: AXNode? = hit
         for _ in 0..<4 {
             guard let n = node else { break }
@@ -571,9 +576,10 @@ public final class Executor {
     /// whole result, even when the original text already matched.
     func replaceSelection(_ selection: SelectedAll, text: String, pid: pid_t, requested: AXNode?, planned: [OSEvent]) -> ExecOutcome {
         let field = selection.field
-        guard mode == .background, preferAX, held.isEmpty, selection.pid == pid, selection.matchesFocus(requested),
-              let value = field.readValue(), value.utf16.count == selection.range.length,
-              value.hashValue == selection.valueHash, field.readRange() == selection.range else {
+        guard selection.pid != ownPID, mode == .background, preferAX, held.isEmpty, selection.pid == pid,
+              selection.matchesFocus(requested), let value = field.readValue(),
+              value.utf16.count == selection.range.length, value.hashValue == selection.valueHash,
+              field.readRange() == selection.range else {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
         let t = clock.now()
@@ -635,6 +641,10 @@ public final class Executor {
 
     /// Insert text into the focused text element of the app.
     func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
+        // AX writes to our own fields trigger AppKit UI updates on this
+        // background queue (a dispatch queue assertion, #2488). Return nil so
+        // the caller falls back to posted key events instead.
+        guard app.pid != ownPID else { return nil }
         let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
         guard let node = candidates.first else { return nil }
         return axType(text, field: AXTextField(node), planned: planned)
@@ -932,7 +942,7 @@ public final class Executor {
         let t = clock.now()
 
         func focus() -> Bool {
-            guard node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
+            guard node.pid != ownPID, node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
             lastFocused = node
             return true
         }
@@ -952,7 +962,7 @@ public final class Executor {
         case .pressElement:
             if node.isText {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
-            } else if node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
+            } else if node.pid != ownPID, node.actions.contains(kAXPressAction), node.perform(kAXPressAction) {
                 return ExecOutcome(ok: true, via: "ax-press", postedAt: t, observed: node.summary, cursor: center)
             }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
@@ -960,7 +970,7 @@ public final class Executor {
             if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             return atCenter(.click(x: 0, y: 0, button: .left, count: 1))
         case .typeElement(_, let text):
-            if let selection {
+            if let selection, selection.pid != ownPID {
                 var out = replaceSelection(selection, text: text, pid: pid, requested: node, planned: [])
                 if out.ok { out.cursor = center }
                 return out

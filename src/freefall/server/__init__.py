@@ -23,8 +23,10 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..config import ConfigError
+from ..redact import redact
 from .dispatch import DryRunOnly, MissingKey
-from .session import Session
+from .session import Session, log
 
 
 def socket_path(port):
@@ -158,6 +160,14 @@ class Hub:
                     await s.emit("error", code="dry_run_only", message=str(exc))
                 except MissingKey as exc:
                     await s.emit("error", code="missing_key", message=str(exc))
+                except ConfigError as exc:
+                    # A provider or decider spec that cannot be built (say
+                    # FREEFALL_PROVIDER=gemini with no model): the request is
+                    # refused with the reason, not a generic bad event, and the
+                    # client can end the run at once (public #2487).
+                    reason = redact(str(exc))[:300]
+                    log(f"config error: {reason}")
+                    await s.emit("error", code="config", message=reason)
                 except (
                     ValueError,
                     TypeError,
@@ -168,7 +178,11 @@ class Hub:
                     SyntaxError,
                     struct.error,
                     OSError,
-                ):
+                ) as exc:
+                    # The session keeps serving, but the real reason goes to
+                    # brain.log: the app only shows the generic line, which
+                    # named nothing (public #73, #2487).
+                    log(f"bad event: {type(exc).__name__}: {redact(str(exc))}")
                     await s.emit(
                         "error",
                         code="bad_event",

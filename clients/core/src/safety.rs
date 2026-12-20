@@ -126,6 +126,9 @@ impl InputArbiter {
     }
 }
 
+/// A GUI's yes/no answer to `confirm.request` (the summary goes in).
+pub type ConfirmAsk = Box<dyn FnMut(&str) -> bool>;
+
 /// What a client without UI answers to `confirm.request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {

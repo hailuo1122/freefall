@@ -232,6 +232,7 @@ fn xvfb_end_to_end() {
             user_events: freefall_linux::user_monitor(monitor),
             // Xvfb: a virtual screen, nothing of this computer.
             consent: None,
+            confirm_ask: None,
             owner_token: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();

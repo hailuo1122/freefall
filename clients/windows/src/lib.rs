@@ -31,6 +31,8 @@ pub mod winlist;
 #[cfg(windows)]
 pub mod win;
 
+use std::time::Instant;
+
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
@@ -143,6 +145,7 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         user_events: Box::new(move || monitor.drain()),
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
+        confirm_ask: None,
         owner_token,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
@@ -154,9 +157,102 @@ fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
+        confirm_ask: None,
         owner_token,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
+}
+
+/// One task for the GUI: the same runner and backends as the CLI, with the
+/// terminal's yes/no and confirmation inputs replaced by the GUI's boxes.
+///
+/// `brain` and `owner_token` come from [`brain::ensure`], which the GUI keeps
+/// alive across tasks so the brain is started once, not once per request.
+/// `stop` is set by the GUI's Stop button: the session sees it as Esc twice.
+/// The GUI's callbacks, kept together so the runner call has one argument.
+pub type GuiOutput = Box<dyn FnMut(String)>;
+pub type GuiAsk = Box<dyn FnMut(&str) -> Option<String>>;
+
+/// Everything one task needs: the brain it talks to, what to ask, and the
+/// GUI's yes/no boxes and output sink.
+pub struct GuiTask {
+    pub brain: String,
+    pub owner_token: Option<String>,
+    pub text: String,
+    pub mode: freefall_client_core::protocol::Mode,
+    pub private: Option<String>,
+    pub seconds: u64,
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub output: GuiOutput,
+    pub ask: GuiAsk,
+    pub confirm: freefall_client_core::safety::ConfirmAsk,
+}
+
+pub fn run_gui_task(task: GuiTask) -> Result<(), String> {
+    let GuiTask {
+        brain,
+        owner_token,
+        text,
+        mode,
+        private,
+        seconds,
+        stop,
+        output,
+        ask,
+        confirm,
+    } = task;
+    let a = Args {
+        brain,
+        text: Some(text),
+        mode,
+        private,
+        fake: false,
+        seconds,
+        yes: false,
+    };
+    #[cfg(windows)]
+    {
+        win::init()?;
+        let target = a.private.as_deref().map(win::find_target).transpose()?;
+        let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+        let monitor = win::monitor::Monitor::start()?;
+        let started = Instant::now();
+        let stop_flag = stop;
+        let hooks = RunHooks {
+            target: target.unwrap_or(FAKE_TARGET),
+            user_events: Box::new(move || {
+                let mut events = monitor.drain();
+                if stop_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    // The InputArbiter treats two Esc keydowns inside a
+                    // second as "stop everything" (same as Esc twice).
+                    let t = started.elapsed().as_secs_f64();
+                    events.push(freefall_client_core::safety::UserEvent {
+                        kind: freefall_client_core::safety::UserEventKind::KeyDown { escape: true },
+                        tag: 0,
+                        t,
+                    });
+                    events.push(freefall_client_core::safety::UserEvent {
+                        kind: freefall_client_core::safety::UserEventKind::KeyDown { escape: true },
+                        tag: 0,
+                        t: t + 0.1,
+                    });
+                }
+                events
+            }),
+            consent: Some(
+                freefall_client_core::consent::Gate::new(freefall_client_core::consent::default_path(), false, ask)
+                    .sharing(disclosure(&a)),
+            ),
+            confirm_ask: Some(confirm),
+            owner_token,
+        };
+        runner::run_with_output(CLIENT_NAME, &a, backends, hooks, output)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (stop, output, ask, confirm);
+        Err("the real Windows backends run on Windows only; use --fake here".into())
+    }
 }
 
 #[cfg(test)]

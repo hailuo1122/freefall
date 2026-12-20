@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization Culture="zh-CN" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <String Id="ShortcutDescription" Value="启动 Freefall 命令行窗口" />
+  <String Id="FeatureTitle" Value="Freefall" />
+  <String Id="ExitText" Value="Freefall 已安装到 [INSTALLFOLDER]。可从桌面或开始菜单的 Freefall 图标启动。" />
+  <String Id="Downgrade" Value="已安装更新版本的 Freefall。" />
+</WixLocalization>

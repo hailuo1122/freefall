@@ -144,6 +144,9 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// A GUI's yes/no box for `confirm.request`. None: headless clients keep
+    /// `cfg.confirm` (deny, so nothing is sent or clicked unseen).
+    confirm_ask: Option<safety::ConfirmAsk>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +178,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_ask: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -427,7 +431,10 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = match self.confirm_ask.as_mut() {
+                    Some(ask) => !self.stopped && ask(&r.summary),
+                    None => self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped,
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -609,6 +616,12 @@ impl<T: Transport> Client<T> {
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
         self.monitor = Some(monitor);
+    }
+
+    /// A GUI's answer box for `confirm.request`. Without one, a headless
+    /// client keeps its policy (deny unless `--yes`), as before.
+    pub fn set_confirm_ask(&mut self, ask: safety::ConfirmAsk) {
+        self.confirm_ask = Some(ask);
     }
 
     /// Feed everything the user did since the last poll to the session.

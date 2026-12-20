@@ -11,11 +11,13 @@ clean Windows does not have.
 
 `tables` reads the MSI's own database, so it sees what the package ships, not
 what the sources say. It fails unless the package has:
-  - the launchers, the client, the brain's python.exe and LICENSE.txt, at
+  - the launchers, both clients (including the GUI), the brain's python.exe
+    and LICENSE.txt, at
     their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
+  - desktop and Start menu entries "Freefall" running the GUI;
   - bin\\ added to PATH;
-  - the setup pages (license, progress, a last page naming the folder);
+  - the setup pages (license, destination folder, progress, a last page
+    naming the folder), WIXUI_INSTALLDIR and the zh-CN language transform;
   - the upgrade code of every earlier release, so it upgrades in place.
 On Windows it reads the MSI through msi.dll; elsewhere through msiinfo
 (msitools).
@@ -41,13 +43,23 @@ REQUIRED_FILES = (
     "freefall-brain.cmd",
     "bin\\freefall-brain.cmd",
     "bin\\freefall-windows.exe",
+    "bin\\freefall-gui.exe",
     "brain\\python\\python.exe",
     "LICENSE.txt",
 )
-# WixUI_Minimal: the license page first, then progress, then the last page.
-REQUIRED_DIALOGS = ("WelcomeEulaDlg", "ProgressDlg", "ExitDialog")
-# The tables the check reads. Only these are read: others, such as WixUI's
-# Binary table, hold streams, which msi.dll will not return as a string.
+# WixUI_InstallDir: welcome, license, destination folder, verify, progress and
+# the last page. The destination page is what makes a custom path possible.
+REQUIRED_DIALOGS = (
+    "WelcomeDlg",
+    "LicenseAgreementDlg",
+    "InstallDirDlg",
+    "VerifyReadyDlg",
+    "ProgressDlg",
+    "ExitDialog",
+)
+# The tables the check reads. Others, such as WixUI's Binary table, hold
+# streams, which msi.dll will not return as a string. The system _Storages
+# table is read separately: it holds the embedded zh-CN transform.
 TABLES = (
     "Directory",
     "Component",
@@ -76,11 +88,23 @@ def _read_msiinfo(msi: Path) -> dict[str, Table]:
     for name in names:
         if name not in TABLES:
             continue
-        out = subprocess.run([exe, "export", str(msi), name], check=True, capture_output=True, text=True).stdout
+        try:
+            out = subprocess.run([exe, "export", str(msi), name], check=True, capture_output=True, text=True).stdout
+        except subprocess.CalledProcessError:
+            tables[name] = []  # stream-only tables are not exportable everywhere
+            continue
         # Line 1: column names; 2: column types; 3: table name and keys; then rows.
         lines = out.split("\r\n") if "\r\n" in out else out.split("\n")
         columns = lines[0].split("\t")
-        tables[name] = [dict(zip(columns, ln.split("\t"))) for ln in lines[3:] if ln]
+        if name == "_Storages":
+            columns = columns[:1]  # Data is a stream, not a string
+        tables[name] = [dict(zip(columns, ln.split("\t")[: len(columns)])) for ln in lines[3:] if ln]
+    try:
+        out = subprocess.run([exe, "export", str(msi), "_Storages"], check=True, capture_output=True, text=True).stdout
+        storage_lines = out.split("\r\n") if "\r\n" in out else out.split("\n")
+        tables["_Storages"] = [{"Name": ln.split("\t")[0]} for ln in storage_lines[3:] if ln]
+    except subprocess.CalledProcessError:
+        tables["_Storages"] = []
     return tables
 
 
@@ -108,7 +132,7 @@ def _read_msidll(msi: Path, dll=None) -> dict[str, Table]:
         ok(code, "MsiRecordGetStringW")
         return buf.value
 
-    def query(db: int, sql: str) -> list[list[str]]:
+    def query(db: int, sql: str, fields: list[int] | None = None) -> list[list[str]]:
         view, rec = handle(), handle()
         ok(dll.MsiDatabaseOpenViewW(db, sql, ctypes.byref(view)), sql)
         try:
@@ -120,7 +144,7 @@ def _read_msidll(msi: Path, dll=None) -> dict[str, Table]:
                     return rows
                 ok(code, "MsiViewFetch")
                 n = dll.MsiRecordGetFieldCount(rec)
-                rows.append([text(rec.value, i) for i in range(1, n + 1)])
+                rows.append([text(rec.value, i) for i in (fields if fields is not None else range(1, n + 1))])
                 dll.MsiCloseHandle(rec)
         finally:
             dll.MsiCloseHandle(view)
@@ -146,7 +170,18 @@ def _read_msidll(msi: Path, dll=None) -> dict[str, Table]:
     ok(dll.MsiOpenDatabaseW(str(msi), None, ctypes.byref(db)), f"MsiOpenDatabaseW {msi}")  # read only
     try:
         names = [r[0] for r in query(db.value, "SELECT `Name` FROM `_Tables`") if r[0] in TABLES]
-        return {n: [dict(zip(columns(db.value, n), r)) for r in query(db.value, f"SELECT * FROM `{n}`")] for n in names}
+        result = {}
+        for n in names:
+            cols = columns(db.value, n)
+            # The transform's Data is a stream: MsiRecordGetStringW cannot read
+            # it, so ask for the Name column only.
+            fields = [1] if n == "_Storages" else None
+            if fields:
+                cols = cols[:1]
+            result[n] = [dict(zip(cols, r)) for r in query(db.value, f"SELECT * FROM `{n}`", fields)]
+        # msi.dll keeps the system _Storages table out of _Tables.
+        result["_Storages"] = [{"Name": r[0]} for r in query(db.value, "SELECT `Name` FROM `_Storages`")]
+        return result
     finally:
         dll.MsiCloseHandle(db)
 
@@ -198,19 +233,20 @@ def problems(tables: dict[str, Table]) -> list[str]:
             out.append(f"File table: no {want} in the install folder")
 
     if "Shortcut" not in tables:
-        out.append("no Shortcut table: no Start menu entry")
+        out.append("no Shortcut table: no Start menu or desktop entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
-        entry = [
-            s
-            for s in tables["Shortcut"]
-            if s.get("Directory_") == "ProgramMenuFolder"
-            and _long(s.get("Name", "")) == "Freefall"
-            and s.get("Target", "").lower() in targets
-        ]
-        if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+        launcher = shipped.get("bin\\freefall-gui.exe")
+        targets = {"[installfolder]bin\\freefall-gui.exe"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        for directory, where in (("ProgramMenuFolder", "Start menu"), ("DesktopFolder", "desktop")):
+            entry = [
+                s
+                for s in tables["Shortcut"]
+                if s.get("Directory_") == directory
+                and _long(s.get("Name", "")) == "Freefall"
+                and s.get("Target", "").lower() in targets
+            ]
+            if not entry:
+                out.append(f"Shortcut table: no {where} entry Freefall running the GUI")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
@@ -221,10 +257,14 @@ def problems(tables: dict[str, Table]) -> list[str]:
     dialogs = {d["Dialog"] for d in tables.get("Dialog", [])}
     shown = {a["Action"] for a in tables.get("InstallUISequence", [])}
     for name in REQUIRED_DIALOGS:
-        if name not in dialogs or name not in shown:
-            out.append(
-                f"no setup page {name} (Dialog and InstallUISequence tables): the installer closes with no last page"
-            )
+        if name not in dialogs:
+            out.append(f"no setup page {name} (Dialog table)")
+    # WixUI_InstallDir reaches the license, folder and verify pages
+    # through Next buttons (ControlEvent table), not from the UI sequence.
+    # Only the first, progress and last pages are sequenced.
+    for name in ("WelcomeDlg", "ProgressDlg", "ExitDialog"):
+        if name not in shown:
+            out.append(f"no setup page {name} in InstallUISequence: no last page")
     if not any(
         c.get("Source") == "WIXUI_EXITDIALOGOPTIONALTEXT" and "[INSTALLFOLDER]" in c.get("Target", "")
         for c in tables.get("CustomAction", [])
@@ -234,6 +274,11 @@ def problems(tables: dict[str, Table]) -> list[str]:
     props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
     if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:
         out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}: it would not upgrade 0.2.0")
+    if props.get("WIXUI_INSTALLDIR", "").upper() != "INSTALLFOLDER":
+        out.append("no WIXUI_INSTALLDIR=INSTALLFOLDER: no Choose Install Location page")
+    storage_names = {s.get("Name", "") for s in tables.get("_Storages", [])}
+    if "2052" not in storage_names:
+        out.append("no embedded zh-CN language transform (2052): the setup UI is English only")
     return out
 
 

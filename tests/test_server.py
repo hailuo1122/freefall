@@ -49,13 +49,13 @@ async def until(ws, kind, **fields):
 
 
 @asynccontextmanager
-async def client(mode="dry-run", **create):
+async def client(mode="dry-run", hub_config=None, **create):
     """A session from the app that started the brain (it proves the owner
     token); owner_token=None: any client of a brain started by hand (no
     owner token), which serves every local client."""
     token = create.pop("owner_token", APP_OWNER_TOKEN)
     hub = Hub(
-        Config(provider="fake", decider="fake", stt="fake:search"),
+        hub_config or Config(provider="fake", decider="fake", stt="fake:search"),
         owner_token=None if token is None else APP_OWNER_TOKEN,
     )
     if token is not None:
@@ -501,6 +501,27 @@ def test_malformed_media_does_not_end_session():
             assert (await until(ws, "computer.commands"))["cmds"][0]["seq"] == 18
 
     asyncio.run(run())
+
+
+def test_a_provider_without_a_model_names_the_reason(monkeypatch, capsys):
+    """public #2487: FREEFALL_PROVIDER=gemini (a vendor with no model) answered
+    every task with the generic bad_event, and the client then waited for a
+    task that never existed. The reason is named, sent, and kept in brain.log."""
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    async def run():
+        async with client(hub_config=Config(provider="gemini", decider="fake", stt="fake:search")) as (ws, s):
+            await send(ws, "input.text.append", text="Describe what is on my screen")
+            err = await until(ws, "error", code="config")
+            assert err["message"] == "provider spec 'gemini' needs a model, e.g. gemini:<model>"
+            # The session keeps serving: a second task gets the same named
+            # refusal, not a dead connection.
+            await send(ws, "input.text.append", text="again")
+            await until(ws, "error", code="config")
+            assert s.job is None
+
+    asyncio.run(run())
+    assert "config error: provider spec 'gemini' needs a model" in capsys.readouterr().err
 
 
 def test_inspect_overlay_and_say():

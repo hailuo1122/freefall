@@ -90,9 +90,10 @@ pub const FAKE_TARGET: TargetBinding = TargetBinding {
     start_time: 1,
 };
 const TASK_TIMEOUT: &str = "timed out before the task ended";
-/// Brain errors that refuse the request itself: the model has no key, or a
-/// scripted demo model was asked to act outside dry-run.
-const REFUSED_REQUEST: [&str; 2] = ["missing_key", "dry_run_only"];
+/// Brain errors that refuse the request itself: the model has no key, a
+/// scripted demo model was asked to act outside dry-run, or the brain cannot
+/// build the configured provider or decider at all (public #2487).
+const REFUSED_REQUEST: [&str; 3] = ["missing_key", "dry_run_only", "config"];
 /// What a run without `--text` prints: it captured nothing.
 pub const NO_SCREEN_SENT: &str = "connected, no screen sent (no --text: connection check only)";
 /// Printed for a brain this launch did not start: it holds no token we
@@ -163,6 +164,10 @@ pub struct RunHooks {
     /// The consent step before the first frame. None only for `--fake`
     /// runs, which send the fixture frame, never this computer's screen.
     pub consent: Option<consent::Gate>,
+    /// A GUI's answer to `confirm.request`: shown the summary, returns the
+    /// user's yes/no. None for headless clients, which keep the policy below
+    /// (deny by default, so no message is sent or button clicked unseen).
+    pub confirm_ask: Option<crate::safety::ConfirmAsk>,
     /// The owner token of the brain this run started itself (Windows starts
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
@@ -177,6 +182,7 @@ impl RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
             consent: None,
+            confirm_ask: None,
             owner_token: None,
         }
     }
@@ -236,6 +242,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = hooks.confirm_ask.take() {
+        c.set_confirm_ask(ask);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -687,6 +696,11 @@ mod tests {
                 "freefall-linux/0.2",
                 "dry_run_only",
                 "The demo model only runs in dry run.",
+            ),
+            (
+                "freefall-windows/0.2",
+                "config",
+                "provider spec 'gemini' needs a model, e.g. gemini:<model>",
             ),
         ];
         for (client, code, message) in cases {

@@ -11,6 +11,13 @@ publish.workspace = true
 name = "freefall-windows"
 path = "src/main.rs"
 
+# The native GUI, modelled on the macOS command box: a window with an ask
+# field, a mode picker and the brain's replies. The Start menu and desktop
+# shortcuts start it, so Windows has a GUI launcher like the Mac app.
+[[bin]]
+name = "freefall-gui"
+path = "src/bin/gui.rs"
+
 # Win32 test target for the end-to-end test on windows-latest: a window with
 # a text field, a password field and a button. On other OSes it only says so.
 [[bin]]
@@ -28,6 +35,7 @@ freefall-client-core.workspace = true
 version = "=0.62.2"
 features = [
     "Foundation",
+    "Win32_Globalization", # the GUI follows the Windows display language
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -52,6 +60,7 @@ features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
+    "Win32_UI_Controls", # the GUI's edit and combo box messages
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

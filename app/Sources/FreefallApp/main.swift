@@ -34,6 +34,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     var updates: UpdateController?
     let updateItem = NSMenuItem(title: "Check for Updates…", action: nil, keyEquivalent: "")
 
+    /// AppKit UI (NSPopover, NSStatusItem, NSWindow) belongs to the main
+    /// thread. The agent can press our own menu-bar item through
+    /// accessibility: AppKit then dispatches the button's action on the
+    /// executor's background queue (`freefall.exec`), and a
+    /// `popover.performClose` there trips
+    /// `BSServiceMainRunLoopQueue assertBarrierOnQueue` and quits the app
+    /// (#2488). Every UI entry point hops first; a call already on the main
+    /// thread runs inline so a real click keeps `NSApp.currentEvent`.
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async { work() } }
+    }
+
     /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
     /// (Cmd+V, Cmd+C, Cmd+A, Cmd+Z) through the main menu's key equivalents. Without one,
     /// nothing sends them to the focused field, so a key could not be pasted.
@@ -70,8 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
         state.openUpdate = { [weak self, weak u] in
-            self?.popover.performClose(nil)
-            u?.menuAction()
+            guard let self else { return }
+            self.onMain {
+                self.popover.performClose(nil)
+                u?.menuAction()
+            }
         }
         updates = u
         installMenu()
@@ -140,8 +155,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// The command box: the popover under the menu-bar icon when the icon is
     /// on screen and clear of the notch, else a floating window (CommandBox).
     func openCommandBox() {
-        NSApp.activate(ignoringOtherApps: true)
-        showCommandBox()
+        onMain { [weak self] in
+            NSApp.activate(ignoringOtherApps: true)
+            self?.showCommandBox()
+        }
     }
 
     /// The menu-bar click and the open shortcut both come here. The popover
@@ -329,6 +346,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// "Screen → OpenAI" next to the icon while frames stream, with the full
     /// sentence as tooltip and accessibility label; the bare icon otherwise.
     func refreshIndicator() {
+        onMain { [weak self] in self?.refreshIndicatorOnMain() }
+    }
+
+    private func refreshIndicatorOnMain() {
         guard let item = statusItem, let b = item.button else { return }
         let activity = state.menuBarActivity
         b.image = StatusIcon.image(running: activity.isActive)
@@ -350,6 +371,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc func togglePopover() {
+        onMain { [weak self] in self?.togglePopoverOnMain() }
+    }
+
+    private func togglePopoverOnMain() {
         guard let b = statusItem?.button else { return }
         if let e = NSApp.currentEvent, e.type == .rightMouseUp || e.modifierFlags.contains(.control) {
             popover.performClose(nil)
@@ -389,7 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return m
     }
 
-    @objc func openSettingsWindow() { show("settings") }
+    @objc func openSettingsWindow() { onMain { [weak self] in self?.show("settings") } }
 
     /// The app menu's update item follows the update phase (title, progress, enabled).
     func refreshUpdateItem() {
@@ -399,6 +424,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func show(_ name: String) {
+        onMain { [weak self] in self?.showOnMain(name) }
+    }
+
+    private func showOnMain(_ name: String) {
         popover.performClose(nil)
         if let w = windows[name] {
             w.makeKeyAndOrderFront(nil)

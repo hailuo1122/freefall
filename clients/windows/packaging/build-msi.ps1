@@ -33,7 +33,7 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.3.0",
+  [string] $Version = "0.3.1",
   [string] $WixVersion = "5.0.2"
 )
 
@@ -59,14 +59,16 @@ $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".c
 $PreviousRustFlags = $env:RUSTFLAGS
 try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
-  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows --bin freefall-gui
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
-Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
-& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
-if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
+foreach ($Exe in @("freefall-windows.exe", "freefall-gui.exe")) {
+  Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\$Exe") -Destination (Join-Path $Stage "bin")
+  & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\$Exe")
+  if ($LASTEXITCODE -ne 0) { throw "$Exe needs a Visual C++ runtime DLL (see above)" }
+}
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -283,7 +285,7 @@ $Unsigned = @(Get-ChildItem -LiteralPath $Stage -Recurse -File | Where-Object $P
 Write-Host "not signed ($($Unsigned.Count)):"
 $Unsigned | ForEach-Object { Write-Host "  $($_.FullName.Substring($Stage.Length + 1))" }
 
-Write-Host "4/4 MSI (WiX $WixVersion)"
+Write-Host "4/4 MSI (WiX $WixVersion), one package, English + zh-CN"
 # Keep each pin in its own directory so changing -WixVersion or building
 # another release cannot silently reuse the previous wix.exe.
 $Tools = Join-Path $Out ("tools\wix-" + [Uri]::EscapeDataString($WixVersion))
@@ -292,21 +294,90 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
   if ($LASTEXITCODE -ne 0) { throw "cannot install WiX $WixVersion" }
 }
 $Wix = Join-Path $Tools "wix.exe"
+$Wxs = Join-Path $Here "Freefall.wxs"
+# Both culture builds must have the SAME ProductCode, or the language
+# transform would change the product identity and msiexec would refuse it.
+# uuid5 makes it stable for a version and different for the next one.
+$ProductCode = & $HostPython -I -c "import uuid; print('{' + str(uuid.uuid5(uuid.NAMESPACE_URL, 'freefall/' + $Version + ')).upper() + '}')"
 $Msi = Join-Path $Out "Freefall-$Version-x64.msi"
-# The UI extension (license, progress and last pages), pinned to the WiX
-# version, in a cache under out\ (wix reads .wix\extensions in the current
-# folder) so no extension from this machine's global cache is used.
+$ZhMsi = Join-Path $Out "Freefall-$Version-x64.zh-CN.msi"
+$Transform = Join-Path $Out "2052.mst"
+$EnLoc = Join-Path $Here "Freefall.en-US.wxl"
+$ZhLoc = Join-Path $Here "Freefall.zh-CN.wxl"
+# The UI extension (license, destination folder, progress and last pages),
+# pinned to the WiX version, in a cache under out\ (wix reads .wix\extensions
+# in the current folder) so no extension from this machine's global cache is used.
 $UiExt = "WixToolset.UI.wixext/$WixVersion"
+$Installer = New-Object -ComObject WindowsInstaller.Installer
+
+# A Chinese RTF for the license page: the original English MIT text plus a
+# translation for reference (the English original governs). RTF escapes every
+# non-ASCII character as \uN?, so the page renders on any Windows code page.
+$ZhLicense = [IO.File]::ReadAllText((Join-Path $Here "license-zh-CN.txt"), [Text.Encoding]::UTF8)
+function Convert-ToRtf([string] $Text) {
+  $sb = [Text.StringBuilder]::new()
+  foreach ($ch in $Text.ToCharArray()) {
+    $code = [int] $ch
+    if ($code -lt 128) {
+      if ($ch -eq '\') { [void] $sb.Append('\\') }
+      elseif ($ch -eq '{') { [void] $sb.Append('\{') }
+      elseif ($ch -eq '}') { [void] $sb.Append('\}') }
+      else { [void] $sb.Append($ch) }
+    } else {
+      $u = if ($code -gt 32767) { $code - 65536 } else { $code }
+      [void] $sb.Append("\u${u}?")
+    }
+  }
+  $sb.ToString()
+}
+$ZhRtf = Join-Path $Out "license-zh-CN.rtf"
+$ZhBody = (Convert-ToRtf $ZhLicense) -replace "`r?`n", "\par`r`n"
+[IO.File]::WriteAllText($ZhRtf, "{\rtf1\ansi\deff0{\fonttbl{\f0 Microsoft YaHei;}}\f0\fs20 " + $ZhBody + "}", [Text.Encoding]::ASCII)
+
 Push-Location -LiteralPath $Out
 try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
-  & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
-    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
-  if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
+  # Primary (English) package: Windows applies the embedded 2052 transform
+  # automatically on a Simplified Chinese display language.
+  & $Wix build $Wxs -arch x64 -ext $UiExt -culture en-US -loc $EnLoc `
+    -d "Version=$Version" -d "ProductCode=$ProductCode" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
+  if ($LASTEXITCODE -ne 0) { throw "wix build failed (en-US)" }
+  # The other language, only to diff its strings into a transform. It is not
+  # shipped: the files (and their cabinet) are identical in both builds.
+  & $Wix build $Wxs -arch x64 -ext $UiExt -culture zh-CN -loc $ZhLoc `
+    -d "Version=$Version" -d "ProductCode=$ProductCode" -d "StageDir=$Stage" -d "LicenseRtf=$ZhRtf" -o $ZhMsi
+  if ($LASTEXITCODE -ne 0) { throw "wix build failed (zh-CN)" }
+  # A language transform from msi.dll: it changes only the UI strings and
+  # ProductLanguage, not the files. WiX's own transform command needs an MSI
+  # export that is not available on every Windows host.
+  $BaseDb = $Installer.OpenDatabase($Msi, 0)
+  $ZhDb = $Installer.OpenDatabase($ZhMsi, 0)
+  $BaseDb.GenerateTransform($ZhDb, $Transform)
+  # Without summary info msiexec rejects the embedded transform (2758).
+  # The flags match WiX's language transform: allow row/table changes,
+  # validate that the ProductCode is the same in both builds.
+  $BaseDb.CreateTransformSummaryInfo($ZhDb, $Transform, 0x3F, 2)
 } finally {
   Pop-Location
 }
+
+# Embed the transform as substorage 2052 and declare both languages in the
+# package's Template summary. msiexec then picks the Chinese UI by itself,
+# with no separate installer and no bootstrapper.
+$Db = $Installer.OpenDatabase($Msi, 1)
+$Record = $Installer.CreateRecord(1)
+$Record.SetStream(1, $Transform)
+$View = $Db.OpenView('INSERT INTO `_Storages` (`Name`,`Data`) VALUES (''2052'', ?)')
+$View.Execute($Record)
+$View.Close()
+# SummaryInformation COM exposes PID_TEMPLATE (7) through Property().
+$Summary = $Db.SummaryInformation(4)
+$Summary.GetType().InvokeMember("Property", "SetProperty", $null, $Summary, @(7, "x64;1033,2052"))
+$Summary.GetType().InvokeMember("Persist", "InvokeMethod", $null, $Summary, $null)
+$Db.Commit()
+
+Remove-Item -LiteralPath $ZhMsi, $Transform -Force
 
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Msi).Hash
 Write-Host "built $Msi"

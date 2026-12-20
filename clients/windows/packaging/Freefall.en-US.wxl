@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WixLocalization Culture="en-US" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <String Id="ShortcutDescription" Value="Start the Freefall command box" />
+  <String Id="FeatureTitle" Value="Freefall" />
+  <String Id="ExitText" Value="Freefall is installed in [INSTALLFOLDER]. Start it from the desktop or the Start menu: Freefall." />
+  <String Id="Downgrade" Value="A newer version of Freefall is already installed." />
+</WixLocalization>

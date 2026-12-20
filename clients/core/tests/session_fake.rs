@@ -209,6 +209,30 @@ fn confirmations_are_denied_and_queries_never_read_other_apps() {
 }
 
 #[test]
+fn a_gui_can_answer_a_confirmation_itself() {
+    // A Windows GUI has a yes/no box where a terminal has stdin. The core
+    // hands it the summary and sends back exactly what the user chose; the
+    // headless default above still denies.
+    let (mut c, mut brain, _) = session(Mode::DryRun, false);
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let asked = seen.clone();
+    c.set_confirm_ask(Box::new(move |summary: &str| {
+        asked.borrow_mut().push(summary.to_string());
+        true
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "k2", "cmd_id": "c1", "summary": "send the message", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+    assert_eq!(&*seen.borrow(), &["send the message".to_string()]);
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k2", "approved": true})
+    );
+}
+
+#[test]
 fn private_background_session_acts_on_the_target_without_the_pointer() {
     let (mut c, mut brain, h) = session(Mode::Background, true);
     h.tree.borrow_mut().extend([
