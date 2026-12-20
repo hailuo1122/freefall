@@ -34,7 +34,10 @@ param(
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
   [string] $Version = "0.3.1",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "7.0.1",
+  # Optional local path to the UI extension DLL, for hosts where
+  # `wix extension add` cannot reach NuGet. CI leaves this empty.
+  [string] $WixExtDll = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -298,7 +301,7 @@ $Wxs = Join-Path $Here "Freefall.wxs"
 # Both culture builds must have the SAME ProductCode, or the language
 # transform would change the product identity and msiexec would refuse it.
 # uuid5 makes it stable for a version and different for the next one.
-$ProductCode = & $HostPython -I -c "import uuid; print('{' + str(uuid.uuid5(uuid.NAMESPACE_URL, 'freefall/' + $Version + ')).upper() + '}')"
+$ProductCode = & $HostPython -I -c "import uuid; print('{' + str(uuid.uuid5(uuid.NAMESPACE_URL, 'freefall/$Version')).upper() + '}')"
 $Msi = Join-Path $Out "Freefall-$Version-x64.msi"
 $ZhMsi = Join-Path $Out "Freefall-$Version-x64.zh-CN.msi"
 $Transform = Join-Path $Out "2052.mst"
@@ -308,6 +311,9 @@ $ZhLoc = Join-Path $Here "Freefall.zh-CN.wxl"
 # pinned to the WiX version, in a cache under out\ (wix reads .wix\extensions
 # in the current folder) so no extension from this machine's global cache is used.
 $UiExt = "WixToolset.UI.wixext/$WixVersion"
+if ($WixExtDll) { $ExtArg = $WixExtDll } else { $ExtArg = $UiExt }
+# WiX 7 binaries require explicit acceptance of their OSMF EULA.
+$Eula = @("-acceptEula", "wix7")
 $Installer = New-Object -ComObject WindowsInstaller.Installer
 
 # A Chinese RTF for the license page: the original English MIT text plus a
@@ -336,16 +342,18 @@ $ZhBody = (Convert-ToRtf $ZhLicense) -replace "`r?`n", "\par`r`n"
 
 Push-Location -LiteralPath $Out
 try {
-  & $Wix extension add $UiExt
-  if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
+  if (-not $WixExtDll) {
+    & $Wix extension add @Eula $UiExt
+    if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
+  }
   # Primary (English) package: Windows applies the embedded 2052 transform
   # automatically on a Simplified Chinese display language.
-  & $Wix build $Wxs -arch x64 -ext $UiExt -culture en-US -loc $EnLoc `
+  & $Wix build $Wxs -arch x64 -ext $ExtArg @Eula -culture en-US -loc $EnLoc `
     -d "Version=$Version" -d "ProductCode=$ProductCode" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed (en-US)" }
   # The other language, only to diff its strings into a transform. It is not
   # shipped: the files (and their cabinet) are identical in both builds.
-  & $Wix build $Wxs -arch x64 -ext $UiExt -culture zh-CN -loc $ZhLoc `
+  & $Wix build $Wxs -arch x64 -ext $ExtArg @Eula -culture zh-CN -loc $ZhLoc `
     -d "Version=$Version" -d "ProductCode=$ProductCode" -d "StageDir=$Stage" -d "LicenseRtf=$ZhRtf" -o $ZhMsi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed (zh-CN)" }
   # A language transform from msi.dll: it changes only the UI strings and
